@@ -1,0 +1,37 @@
+# CI publique : télécharge les archives officielles, construit et teste les modèles dbt.
+# L'export vers Supabase tourne en production depuis le dépôt (privé) de l'application.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "23 4 * * 1"   # chaque lundi : vérifie que le format des archives n'a pas changé
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: data
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: data/requirements.txt
+      - run: pip install -r requirements.txt
+      - name: Ingestion (archives officielles)
+        run: python -I ingest.py
+      - name: Modèles et tests dbt
+        working-directory: data/dbt
+        run: dbt build --profiles-dir .
+      - name: Génération des lots SQL (sans envoi)
+        run: python -I export.py
+      - name: Chiffres clés 2026
+        working-directory: .
+        run: python -I data/ingest.py --years 2026 && python -I analysis/stats_2026.py

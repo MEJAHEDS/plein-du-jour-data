@@ -1,0 +1,11 @@
+version: 2
+sources:
+  - name: lake
+    description: Fichiers Parquet produits par data/ingest.py (flux officiel des prix des carburants).
+    meta:
+      external_location: "../lake/{name}.parquet"
+    tables:
+      - name: stations
+      - name: price_changes
+        meta:
+          external_location: "read_parquet('../lake/price_changes_*.parquet')"

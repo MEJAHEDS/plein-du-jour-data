@@ -1,0 +1,16 @@
+name: plein_du_jour
+version: "1.0.0"
+config-version: 2
+profile: plein_du_jour
+model-paths: ["models"]
+vars:
+  # Fenêtre d'analyse pour la fiabilité des stations (jours).
+  window_days: 90
+  # Un prix non modifié depuis plus longtemps est considéré comme périmé (même règle que l'app).
+  max_price_age_days: 8
+models:
+  plein_du_jour:
+    staging:
+      +materialized: view
+    marts:
+      +materialized: table

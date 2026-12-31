@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+data/raw/
+data/lake/
+data/out/
+data/*.duckdb
+data/dbt/target/
+data/dbt/logs/
+.DS_Store

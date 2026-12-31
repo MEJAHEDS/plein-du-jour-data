@@ -1,0 +1,25 @@
+version: 2
+models:
+  - name: fct_station_daily_price
+    description: Prix affiché par station et carburant en fin de journée (dernier prix connu de moins de 8 jours).
+    columns:
+      - name: price
+        tests: [not_null]
+  - name: mart_station_reliability
+    description: Fiabilité de chaque station sur 90 jours (part des jours parmi les 25 % les moins chères du département), exportée vers Supabase.
+    tests:
+      - dbt_utils_unique_combination:
+          columns: [station_id, fuel]
+    columns:
+      - name: cheap_share
+        tests: [not_null]
+      - name: typical_price
+        tests: [not_null]
+  - name: mart_dept_daily_median
+    description: Prix médian par département, carburant et jour (hors autoroute), exporté vers Supabase pour le carnet de pleins.
+    tests:
+      - dbt_utils_unique_combination:
+          columns: [dept, fuel, day]
+    columns:
+      - name: median_price
+        tests: [not_null]

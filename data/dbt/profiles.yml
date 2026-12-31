@@ -1,0 +1,7 @@
+plein_du_jour:
+  target: dev
+  outputs:
+    dev:
+      type: duckdb
+      path: "{{ env_var('PDJ_DUCKDB', '../warehouse.duckdb') }}"
+      threads: 4
