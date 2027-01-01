@@ -8,4 +8,4 @@ sources:
       - name: stations
       - name: price_changes
         meta:
-          external_location: "read_parquet('../lake/price_changes_*.parquet')"
+          external_location: "read_parquet('../lake/price_changes.parquet')"

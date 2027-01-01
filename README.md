@@ -35,7 +35,7 @@ Il faut pour ça l'historique complet des prix de ~10 000 stations, nettoyé, cl
 
 ```mermaid
 flowchart LR
-  A["Archives officielles<br/>donnees.roulez-eco.fr<br/>(XML zippé, Licence Ouverte)"] -->|ingest.py| B["Lac Parquet<br/>une ligne par changement de prix"]
+  A["Fichiers quotidiens officiels<br/>donnees.roulez-eco.fr<br/>(XML zippé, Licence Ouverte)"] -->|ingest.py| B["Lac Parquet incrémental<br/>une ligne par changement de prix"]
   B -->|dbt + DuckDB| C["staging<br/>stg_price_changes · stg_stations"]
   C --> D["faits<br/>fct_station_daily_price<br/>fct_station_daily_rank"]
   D --> E["marts testés<br/>mart_station_reliability<br/>mart_dept_daily_median"]
@@ -46,7 +46,7 @@ flowchart LR
 
 | Étape | Fichier | Rôle |
 |---|---|---|
-| Ingestion | [`data/ingest.py`](data/ingest.py) | Télécharge l'archive annuelle, lit le XML en flux (`iterparse`, mémoire constante), écrit le Parquet |
+| Ingestion | [`data/ingest.py`](data/ingest.py) | Ajoute au lac les fichiers quotidiens officiels des jours manquants (XML lu en flux, mémoire constante), fenêtre glissante de 400 jours |
 | Staging | [`stg_price_changes`](data/dbt/models/staging/stg_price_changes.sql), [`stg_stations`](data/dbt/models/staging/stg_stations.sql) | Typage, filtres de prix aberrants, département (Corse et outre-mer compris), autoroute ou route |
 | Prix journalier | [`fct_station_daily_price`](data/dbt/models/marts/fct_station_daily_price.sql) | Prix affiché en fin de journée ; un prix non modifié depuis plus de 8 jours est considéré comme périmé |
 | Classement | [`fct_station_daily_rank`](data/dbt/models/marts/fct_station_daily_rank.sql) | Rang de chaque station dans son département, chaque jour ; les autoroutes sont classées entre elles |
@@ -68,6 +68,10 @@ flowchart LR
   d'erreur explicite (vide, ou pas au format `postgresql://`).
 - **Lecture publique sans exposer les tables.** L'appli utilise une clé anonyme ; elle ne peut qu'appeler
   trois fonctions en lecture (`station_stats`, `station_reliability`, `dept_medians`), avec des paramètres bornés.
+- **Ne pas dépendre d'un seul fichier source.** Le 31 décembre 2026, l'archive annuelle officielle a été
+  republiée avec tous ses prix vides. Le pipeline s'est arrêté sans rien écraser, puis est passé à un lac
+  incrémental : il garde son historique entre deux exécutions et y ajoute chaque jour le fichier quotidien
+  officiel. L'archive annuelle ne sert plus qu'à reconstruire une année (`--backfill`).
 - **Planification réaliste.** Le cron de GitHub prend parfois plusieurs heures de retard. Le pipeline a un
   créneau de secours qui vérifie d'abord si l'exécution du jour a déjà réussi ; comme l'export est
   idempotent, une double exécution ne casse rien.
@@ -75,7 +79,8 @@ flowchart LR
 ## Ce que disent les données (gazole, 2026)
 
 Calculé sur 3,09 millions de prix journaliers de 9 809 stations, du 1er janvier au 30 décembre 2026.
-Reproductible avec [`analysis/stats_2026.py`](analysis/stats_2026.py).
+Reproductible avec [`analysis/stats_2026.py`](analysis/stats_2026.py), à partir de l'archive annuelle 2026
+(calcul fait le 31 décembre, avant que la source ne republie cette archive vide).
 
 | Question | Réponse |
 |---|---|
@@ -91,10 +96,10 @@ stations bon marché le restent toute l'année. C'est exactement ce que l'appli 
 
 ```sh
 python3 -m venv .venv && .venv/bin/pip install -r data/requirements.txt
-.venv/bin/python -I data/ingest.py                          # archives -> data/lake/*.parquet
+.venv/bin/python -I data/ingest.py                          # fichiers quotidiens -> data/lake/
 (cd data/dbt && ../../.venv/bin/dbt build --profiles-dir .) # modèles + tests
 .venv/bin/python -I data/export.py                          # lots SQL dans data/out/ (sans envoi)
-.venv/bin/python -I analysis/stats_2026.py                  # chiffres ci-dessus
+.venv/bin/python -I data/ingest.py --backfill 2026 && .venv/bin/python -I analysis/stats_2026.py  # chiffres ci-dessus
 ```
 
 L'envoi en base (`export.py --push`) tourne en production depuis le dépôt de l'application, qui reste privé.

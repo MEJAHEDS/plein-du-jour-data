@@ -25,13 +25,16 @@ jobs:
           cache: pip
           cache-dependency-path: data/requirements.txt
       - run: pip install -r requirements.txt
-      - name: Ingestion (archives officielles)
+      - name: Ingestion (fichiers quotidiens officiels, ~5 dernières semaines)
         run: python -I ingest.py
       - name: Modèles et tests dbt
         working-directory: data/dbt
         run: dbt build --profiles-dir .
       - name: Génération des lots SQL (sans envoi)
         run: python -I export.py
-      - name: Chiffres clés 2026
+      # Dépend de l'archive annuelle 2026, republiée vide par la source le 31/12/2026 :
+      # cette étape peut échouer sans que le pipeline lui-même soit en cause.
+      - name: Chiffres clés 2026 (archive annuelle)
         working-directory: .
-        run: python -I data/ingest.py --years 2026 && python -I analysis/stats_2026.py
+        continue-on-error: true
+        run: python -I data/ingest.py --backfill 2026 && python -I analysis/stats_2026.py

@@ -1,6 +1,6 @@
 """Chiffres clés 2026 (gazole), recalculables à partir du lac Parquet.
 
-Prérequis : python -I data/ingest.py --years 2026
+Prérequis : python -I data/ingest.py --backfill 2026   (archive annuelle complète)
 Usage     : python -I analysis/stats_2026.py
 
 Méthode : prix affiché par chaque station en fin de journée (dernier changement connu,
@@ -13,14 +13,14 @@ import pathlib
 import duckdb
 
 LAKE = pathlib.Path(__file__).resolve().parent.parent / "data" / "lake"
-if not (LAKE / "price_changes_2026.parquet").exists():
-    raise SystemExit("Archive 2026 absente : lancez d'abord python -I data/ingest.py --years 2026")
+if not (LAKE / "price_changes.parquet").exists():
+    raise SystemExit("Lac absent : lancez d'abord python -I data/ingest.py --backfill 2026")
 c = duckdb.connect()
 
 c.sql(f"""
 create table ch as
-  select station_id, changed_at, price from '{LAKE}/price_changes_2026.parquet'
-  where fuel = 'gazole' and price between 0.5 and 4;
+  select station_id, changed_at, price from '{LAKE}/price_changes.parquet'
+  where fuel = 'gazole' and price between 0.5 and 4 and year(changed_at) = 2026;
 create table st as select * from '{LAKE}/stations.parquet';
 create table days as
   select d::date as day from range(date '2026-01-01', date '2026-12-31', interval 1 day) t(d);

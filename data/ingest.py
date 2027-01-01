@@ -1,12 +1,20 @@
 """Ingestion des prix des carburants (données officielles, Licence Ouverte Etalab).
 
-Télécharge les archives annuelles de donnees.roulez-eco.fr (toutes les variations de prix
-de chaque station), et les convertit en Parquet :
-  lake/price_changes_<année>.parquet  (une ligne par changement de prix)
-  lake/stations.parquet               (dernière fiche connue de chaque station)
+Le lac est incrémental : il garde son historique d'une exécution à l'autre et ajoute, à chaque
+exécution, les fichiers quotidiens officiels (donnees.roulez-eco.fr/opendata/jour/AAAAMMJJ) des
+jours qui lui manquent. L'archive annuelle ne sert qu'à reconstruire l'historique (--backfill) :
+elle a déjà été publiée vide une fois, on n'en dépend donc plus au quotidien.
 
-Usage : python ingest.py [--days 120] [--years 2025 2026]
-Par défaut : les années nécessaires pour couvrir les N derniers jours.
+  lake/price_changes.parquet  (une ligne par changement de prix, fenêtre glissante)
+  lake/stations.parquet       (dernière fiche connue de chaque station)
+
+En production, le lac est conservé comme fichier d'une release GitHub (voir le workflow).
+
+Usage :
+  python ingest.py                     # ajoute les jours manquants au lac existant
+  python ingest.py --require-lake      # idem, échoue si le lac est absent (production)
+  python ingest.py --backfill 2026     # recharge une année complète depuis l'archive annuelle
+Sans lac ni --backfill, démarre avec les fichiers quotidiens encore en ligne (environ 5 semaines).
 """
 
 from __future__ import annotations
@@ -19,48 +27,39 @@ import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 
+import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 
 ROOT = pathlib.Path(__file__).resolve().parent
-RAW = ROOT / "raw"
 LAKE = ROOT / "lake"
-URL = "https://donnees.roulez-eco.fr/opendata/annee/{year}"
+CHANGES = LAKE / "price_changes.parquet"
+STATIONS = LAKE / "stations.parquet"
+URL_YEAR = "https://donnees.roulez-eco.fr/opendata/annee/{year}"
+URL_DAY = "https://donnees.roulez-eco.fr/opendata/jour/{day:%Y%m%d}"
 
 # Noms du flux officiel -> clés utilisées par l'app (lib/models/station.dart).
 FUELS = {"Gazole": "gazole", "E10": "e10", "SP95": "sp95", "SP98": "sp98", "E85": "e85", "GPLc": "gplc"}
+SCHEMA = pa.schema([("station_id", pa.string()), ("fuel", pa.string()),
+                    ("changed_at", pa.timestamp("s")), ("price", pa.float64())])
 
 
-def download(year: int, force: bool) -> pathlib.Path | None:
-    """Renvoie le chemin de l'archive, ou None si elle n'est pas encore publiée."""
-    RAW.mkdir(exist_ok=True)
-    path = RAW / f"annee_{year}.zip"
-    # L'année en cours change tous les jours : on la retélécharge. Une année passée est figée,
-    # à condition que la copie locale date d'après sa fin (sinon il lui manque les derniers jours).
-    if path.exists() and not force and year < dt.date.today().year and zipfile.is_zipfile(path):
-        saved = dt.date.fromtimestamp(path.stat().st_mtime)
-        if saved > dt.date(year + 1, 1, 1):
-            return path
-    req = urllib.request.Request(URL.format(year=year), headers={"User-Agent": "plein-du-jour-data/1.0"})
+def fetch(url: str) -> bytes | None:
+    """Télécharge une archive ; None si le site renvoie autre chose qu'un zip (pas encore publiée)."""
+    req = urllib.request.Request(url, headers={"User-Agent": "plein-du-jour-data/1.0"})
     with urllib.request.urlopen(req, timeout=300) as r:
-        path.write_bytes(r.read())
-    if not zipfile.is_zipfile(path):
-        # Début janvier, le site renvoie une page HTML tant que l'archive de l'année n'existe pas.
-        path.unlink()
-        print(f"{year}: archive pas encore publiée, année ignorée")
-        return None
-    return path
+        data = r.read()
+    return data if zipfile.is_zipfile(io.BytesIO(data)) else None
 
 
-def parse(zip_path: pathlib.Path, year: int) -> dict[str, dict]:
-    """Écrit les changements de prix en Parquet, renvoie les fiches stations vues."""
+def parse(data: bytes) -> tuple[pa.Table, dict[str, dict]]:
+    """Lit le XML officiel (annuel ou quotidien, même format) : changements de prix et fiches stations."""
     stations: dict[str, dict] = {}
-    cols = {k: [] for k in ("station_id", "fuel", "changed_at", "price")}
-    with zipfile.ZipFile(zip_path) as z:
+    cols = {k: [] for k in SCHEMA.names}
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
         name = next((n for n in z.namelist() if n.endswith(".xml")), None)
         if name is None:
-            print(f"{year}: archive sans fichier XML, ignorée")
-            return stations
+            return SCHEMA.empty_table(), stations
         with z.open(name) as f:
             for _, el in ET.iterparse(io.BufferedReader(f), events=("end",)):
                 if el.tag != "pdv":
@@ -88,48 +87,80 @@ def parse(zip_path: pathlib.Path, year: int) -> dict[str, dict]:
                     cols["changed_at"].append(dt.datetime.fromisoformat(maj.replace(" ", "T")[:19]))
                     cols["price"].append(price)
                 el.clear()
-    LAKE.mkdir(exist_ok=True)
-    out = LAKE / f"price_changes_{year}.parquet"
-    if not cols["changed_at"]:
-        # Le 1er janvier, l'archive de la nouvelle année existe mais ne contient encore aucun prix.
-        out.unlink(missing_ok=True)
-        print(f"{year}: aucun changement de prix pour l'instant, année ignorée")
-        return stations
-    table = pa.table({
-        "station_id": pa.array(cols["station_id"], pa.string()),
-        "fuel": pa.array(cols["fuel"], pa.string()),
-        "changed_at": pa.array(cols["changed_at"], pa.timestamp("s")),
-        "price": pa.array(cols["price"], pa.float64()),
-    })
-    pq.write_table(table, out, compression="zstd")
-    print(f"{year}: {table.num_rows:,} changements, {len(stations):,} stations, dernier : {max(cols['changed_at'])}")
-    return stations
+    return pa.table(cols, schema=SCHEMA), stations
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--days", type=int, default=120)
-    ap.add_argument("--years", type=int, nargs="*")
-    ap.add_argument("--force", action="store_true")
+    ap.add_argument("--backfill", type=int, nargs="*", default=[], help="années à recharger en entier")
+    ap.add_argument("--require-lake", action="store_true", help="échoue si le lac est absent")
+    ap.add_argument("--start-days", type=int, default=45, help="sans lac : jours quotidiens à charger")
+    ap.add_argument("--keep-days", type=int, default=400, help="historique conservé dans le lac")
     args = ap.parse_args()
     today = dt.date.today()
-    years = args.years or sorted({today.year, (today - dt.timedelta(days=args.days)).year})
+    LAKE.mkdir(exist_ok=True)
+
+    parts: list[pa.Table] = []
     stations: dict[str, dict] = {}
-    for y in years:
-        path = download(y, args.force)
-        if path is None:
-            (LAKE / f"price_changes_{y}.parquet").unlink(missing_ok=True)
+    if CHANGES.exists():
+        parts.append(pq.read_table(CHANGES).cast(SCHEMA))
+        print(f"lac existant : {parts[0].num_rows:,} changements")
+    elif args.require_lake:
+        raise SystemExit(f"Lac absent ({CHANGES.name}) : arrêt, aucune donnée envoyée.")
+    if STATIONS.exists():
+        stations = {r["station_id"]: r for r in pq.read_table(STATIONS).to_pylist()}
+
+    for year in args.backfill:
+        data = fetch(URL_YEAR.format(year=year))
+        table, seen = parse(data) if data else (SCHEMA.empty_table(), {})
+        if table.num_rows == 0:
+            raise SystemExit(f"Archive {year} vide ou absente côté source : backfill impossible.")
+        parts.append(table)
+        stations.update(seen)
+        print(f"backfill {year} : {table.num_rows:,} changements")
+
+    # Jours à ajouter : depuis le dernier jour présent dans le lac (rechargé, il peut être incomplet).
+    if parts and sum(t.num_rows for t in parts):
+        last = max(max(t.column("changed_at").to_pylist(), default=dt.datetime.min) for t in parts).date()
+        start = max(last, today - dt.timedelta(days=args.start_days))
+    else:
+        start = today - dt.timedelta(days=args.start_days)
+    day, added, missing = start, 0, []
+    while day < today:  # le fichier du jour n'existe qu'une fois la journée terminée
+        data = fetch(URL_DAY.format(day=day))
+        if data:
+            table, seen = parse(data)
+            parts.append(table)
+            stations.update(seen)  # le plus récent l'emporte
+            added += table.num_rows
         else:
-            stations.update(parse(path, y))  # l'année la plus récente l'emporte
-        # Seule l'année en cours peut être vide (premiers jours de janvier). Une année passée vide
-        # = archive officielle défectueuse : on s'arrête plutôt que de calculer sur un historique tronqué.
-        if y < today.year and not (LAKE / f"price_changes_{y}.parquet").exists():
-            raise SystemExit(f"Archive {y} vide ou absente côté source : arrêt, aucune donnée envoyée.")
-    if not list(LAKE.glob("price_changes_*.parquet")):
-        raise SystemExit("Aucun changement de prix ingéré : archives vides ou introuvables.")
-    rows = list(stations.values())
-    pq.write_table(pa.Table.from_pylist(rows), LAKE / "stations.parquet")
-    print(f"stations.parquet : {len(rows):,} stations")
+            missing.append(day.isoformat())
+        day += dt.timedelta(days=1)
+    print(f"fichiers quotidiens depuis le {start} : {added:,} prix lus"
+          + (f", absents : {', '.join(missing)}" if missing else ""))
+
+    if not parts:
+        raise SystemExit("Aucun prix ingéré : ni lac, ni archive, ni fichier quotidien.")
+    con = duckdb.connect()
+    con.register("t", pa.concat_tables(parts))
+    merged = con.sql(f"""
+        select distinct station_id, fuel, changed_at, round(price, 3) as price from t
+        where changed_at >= current_date - interval {args.keep_days} day
+        order by station_id, fuel, changed_at
+    """).to_arrow_table()
+    if merged.num_rows == 0:
+        raise SystemExit("Lac vide après fusion : arrêt.")
+    newest = max(merged.column("changed_at").to_pylist())
+    if newest.date() < today - dt.timedelta(days=3):
+        raise SystemExit(f"Dernier prix du {newest:%Y-%m-%d} : données pas à jour côté source, arrêt.")
+
+    pq.write_table(merged.cast(SCHEMA), CHANGES, compression="zstd")
+    for old in LAKE.glob("price_changes_*.parquet"):  # ancien format, un fichier par année
+        old.unlink()
+    pq.write_table(pa.Table.from_pylist(list(stations.values())), STATIONS)
+    oldest = min(merged.column("changed_at").to_pylist())
+    print(f"lac : {merged.num_rows:,} changements du {oldest:%Y-%m-%d} au {newest:%Y-%m-%d %H:%M}, "
+          f"{len(stations):,} stations")
 
 
 if __name__ == "__main__":
