@@ -31,15 +31,24 @@ URL = "https://donnees.roulez-eco.fr/opendata/annee/{year}"
 FUELS = {"Gazole": "gazole", "E10": "e10", "SP95": "sp95", "SP98": "sp98", "E85": "e85", "GPLc": "gplc"}
 
 
-def download(year: int, force: bool) -> pathlib.Path:
+def download(year: int, force: bool) -> pathlib.Path | None:
+    """Renvoie le chemin de l'archive, ou None si elle n'est pas encore publiée."""
     RAW.mkdir(exist_ok=True)
     path = RAW / f"annee_{year}.zip"
-    # L'année en cours change tous les jours : on la retélécharge ; les années passées sont figées.
-    if path.exists() and not force and year < dt.date.today().year:
-        return path
+    # L'année en cours change tous les jours : on la retélécharge. Une année passée est figée,
+    # à condition que la copie locale date d'après sa fin (sinon il lui manque les derniers jours).
+    if path.exists() and not force and year < dt.date.today().year and zipfile.is_zipfile(path):
+        saved = dt.date.fromtimestamp(path.stat().st_mtime)
+        if saved > dt.date(year + 1, 1, 1):
+            return path
     req = urllib.request.Request(URL.format(year=year), headers={"User-Agent": "plein-du-jour-data/1.0"})
     with urllib.request.urlopen(req, timeout=300) as r:
         path.write_bytes(r.read())
+    if not zipfile.is_zipfile(path):
+        # Début janvier, le site renvoie une page HTML tant que l'archive de l'année n'existe pas.
+        path.unlink()
+        print(f"{year}: archive pas encore publiée, année ignorée")
+        return None
     return path
 
 
@@ -48,7 +57,10 @@ def parse(zip_path: pathlib.Path, year: int) -> dict[str, dict]:
     stations: dict[str, dict] = {}
     cols = {k: [] for k in ("station_id", "fuel", "changed_at", "price")}
     with zipfile.ZipFile(zip_path) as z:
-        name = next(n for n in z.namelist() if n.endswith(".xml"))
+        name = next((n for n in z.namelist() if n.endswith(".xml")), None)
+        if name is None:
+            print(f"{year}: archive sans fichier XML, ignorée")
+            return stations
         with z.open(name) as f:
             for _, el in ET.iterparse(io.BufferedReader(f), events=("end",)):
                 if el.tag != "pdv":
@@ -77,13 +89,19 @@ def parse(zip_path: pathlib.Path, year: int) -> dict[str, dict]:
                     cols["price"].append(price)
                 el.clear()
     LAKE.mkdir(exist_ok=True)
+    out = LAKE / f"price_changes_{year}.parquet"
+    if not cols["changed_at"]:
+        # Le 1er janvier, l'archive de la nouvelle année existe mais ne contient encore aucun prix.
+        out.unlink(missing_ok=True)
+        print(f"{year}: aucun changement de prix pour l'instant, année ignorée")
+        return stations
     table = pa.table({
         "station_id": pa.array(cols["station_id"], pa.string()),
         "fuel": pa.array(cols["fuel"], pa.string()),
         "changed_at": pa.array(cols["changed_at"], pa.timestamp("s")),
         "price": pa.array(cols["price"], pa.float64()),
     })
-    pq.write_table(table, LAKE / f"price_changes_{year}.parquet", compression="zstd")
+    pq.write_table(table, out, compression="zstd")
     print(f"{year}: {table.num_rows:,} changements, {len(stations):,} stations, dernier : {max(cols['changed_at'])}")
     return stations
 
@@ -98,7 +116,17 @@ def main() -> None:
     years = args.years or sorted({today.year, (today - dt.timedelta(days=args.days)).year})
     stations: dict[str, dict] = {}
     for y in years:
-        stations.update(parse(download(y, args.force), y))  # l'année la plus récente l'emporte
+        path = download(y, args.force)
+        if path is None:
+            (LAKE / f"price_changes_{y}.parquet").unlink(missing_ok=True)
+        else:
+            stations.update(parse(path, y))  # l'année la plus récente l'emporte
+        # Seule l'année en cours peut être vide (premiers jours de janvier). Une année passée vide
+        # = archive officielle défectueuse : on s'arrête plutôt que de calculer sur un historique tronqué.
+        if y < today.year and not (LAKE / f"price_changes_{y}.parquet").exists():
+            raise SystemExit(f"Archive {y} vide ou absente côté source : arrêt, aucune donnée envoyée.")
+    if not list(LAKE.glob("price_changes_*.parquet")):
+        raise SystemExit("Aucun changement de prix ingéré : archives vides ou introuvables.")
     rows = list(stations.values())
     pq.write_table(pa.Table.from_pylist(rows), LAKE / "stations.parquet")
     print(f"stations.parquet : {len(rows):,} stations")
